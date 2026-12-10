@@ -31,7 +31,7 @@ reset = """
 .wx-root table,.wx-root tr,.wx-root th,.wx-root td{border-left:0;border-right:0;border-top:0;background-color:transparent;box-shadow:none;margin:0}
 .wx-root table{width:auto;max-width:none}
 .wx-root .wx-days,.wx-root .cmp{width:100%}
-.wx-root h1,.wx-root h2{font-family:inherit;color:var(--text);text-transform:none;letter-spacing:normal;padding:0;border:0;background:none}
+.wx-root h1,.wx-root h2{font-family:inherit;text-transform:none;letter-spacing:normal;padding:0;border:0;background:none}
 .wx-root p,.wx-root ul{margin-top:0}
 .wx-root button{text-transform:none;letter-spacing:normal;box-shadow:none;line-height:1.4;height:auto;margin:0}
 .wx-root input{height:auto;margin:0;box-shadow:none}
