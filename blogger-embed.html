@@ -114,6 +114,9 @@ details.card[open] summary::after{transform:rotate(-90deg)}
 .cmp th,.cmp td{padding:7px 8px;border-bottom:1px solid var(--border);text-align:center;white-space:nowrap;font-variant-numeric:tabular-nums}
 .cmp th{font-weight:500;color:var(--text-2);font-size:12px}
 .cmp td.m{text-align:left;font-weight:600}
+.cmp td.m small{display:block;font-size:11px;font-weight:500;color:var(--text-2)}
+.cmp tr.hr td{background:var(--rain-soft)}
+.cmp tr.hr td.m small{color:var(--rain);font-weight:700}
 .cmp .hi{color:var(--temp)} .cmp .pr{color:var(--rain);font-size:12px}
 .cmp .na{color:var(--text-2)}
 
@@ -199,7 +202,7 @@ details.card[open] summary::after{transform:rotate(-90deg)}
 
     <details class="card">
       <summary>📊 모델별 예보 비교 (7일)</summary>
-      <p class="sub">각국 기상 모델의 단일 예보값. 최저/최고 기온(°C)과 강수량(mm). “—”는 예보 기간 밖입니다.</p>
+      <p class="sub">각국 기상 모델의 단일 예보값. 최저/최고 기온(°C)과 강수량(mm). 격자가 촘촘할수록(★) 동네 단위 차이를 더 잘 반영합니다. 고해상도 모델은 예보 기간이 2~3일로 짧고, “—”는 예보 기간 밖입니다.</p>
       <div class="scroll"><table class="cmp" id="wx-cmp"></table></div>
     </details>
   </div>
@@ -223,10 +226,12 @@ details.card[open] summary::after{transform:rotate(-90deg)}
 const $ = id => document.getElementById(id);
 const DOW = ["일","월","화","수","목","금","토"];
 const ENS_MODELS = "ecmwf_ifs025,gfs025,icon_seamless,gem_global";
+// [모델 키, 이름, 격자 해상도, 고해상도 강조 여부]
 const DET_MODELS = [
-  ["kma_seamless","기상청 KMA (한국)"],["ecmwf_ifs025","ECMWF (유럽)"],["gfs_seamless","GFS (미국)"],
-  ["icon_seamless","ICON (독일)"],["jma_seamless","JMA (일본)"],["ukmo_seamless","UKMO (영국)"],
-  ["meteofrance_seamless","Météo-France"],["gem_seamless","GEM (캐나다)"]
+  ["jma_msm","JMA 고해상도 (일본)","5km",true],["kma_seamless","기상청 KMA (한국)","1.5–12km",true],
+  ["ecmwf_ifs","ECMWF (유럽)","9km"],["gfs_seamless","GFS (미국)","13–25km"],
+  ["icon_seamless","ICON (독일)","13km"],["ukmo_seamless","UKMO (영국)","10km"],
+  ["meteofrance_seamless","Météo-France","25km"],["gem_seamless","GEM (캐나다)","15km"]
 ];
 const ENS_NAME = k => k.includes("ecmwf") ? "ECMWF (유럽)" : k.includes("gefs")||k.includes("gfs") ? "GFS (미국)"
   : k.includes("icon") ? "ICON (독일)" : k.includes("gem") ? "GEM (캐나다)" : k;
@@ -498,17 +503,20 @@ function render(a, det, cur, todayStr){
     dd.forEach((s,i)=>{ (byD[s.slice(0,10)] ||= []).push(i); });
     const dates = Object.keys(byD).filter(x => x >= todayStr).slice(0,7);
     let cm = `<thead><tr><th style="text-align:left">모델</th>${dates.map((d,i)=>{const L=dayLabel(d,i);return `<th>${i<3?L.rel:L.md} (${L.dow})</th>`;}).join("")}</tr></thead><tbody>`;
-    DET_MODELS.forEach(([key,name]) => {
+    DET_MODELS.forEach(([key,name,res,hiRes]) => {
       const T = det.hourly[`temperature_2m_${key}`], P = det.hourly[`precipitation_${key}`];
       if (!T) return;
       const cells = dates.map(d => {
         const tv = byD[d].map(i=>T[i]).filter(v=>v!=null), pv = byD[d].map(i=>P?.[i]).filter(v=>v!=null);
-        if (tv.length < byD[d].length*0.8) return `<td class="na">—</td>`;
+        const full = tv.length >= byD[d].length*0.8;
+        // 고해상도 모델은 예보가 하루 중간에 끝나도 6시간 이상이면 표시
+        if (!full && !(hiRes && tv.length >= 6)) return `<td class="na">—</td>`;
         const ps = sum(pv);
-        return `<td>${Math.round(Math.min(...tv))}° / <span class="hi">${Math.round(Math.max(...tv))}°</span><br><span class="pr">${ps>=0.1?ps.toFixed(1)+"mm":"&nbsp;"}</span></td>`;
+        const until = full ? "" : `<br><span class="na" style="font-size:11px">~${+dd[byD[d].filter(i=>T[i]!=null).pop()].slice(11,13)}시까지</span>`;
+        return `<td>${Math.round(Math.min(...tv))}° / <span class="hi">${Math.round(Math.max(...tv))}°</span><br><span class="pr">${ps>=0.1?ps.toFixed(1)+"mm":"&nbsp;"}</span>${until}</td>`;
       });
       if (cells.every(x => x.includes('class="na"'))) return;
-      cm += `<tr><td class="m">${name}</td>${cells.join("")}</tr>`;
+      cm += `<tr${hiRes ? ' class="hr"' : ""}><td class="m">${name}<small>${hiRes ? "★ " : ""}격자 ${res}</small></td>${cells.join("")}</tr>`;
     });
     $("wx-cmp").innerHTML = cm + "</tbody>";
   } else {
