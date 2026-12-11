@@ -953,7 +953,7 @@ const RadarMap = (() => {
     return im;
   };
   // 레이더·구름 타일을 내려받아 색을 다시 칠한 캔버스로 보관
-  const procs = new Map(), fails = new Map();
+  const procs = new Map(), fails = new Map(), dead = new Set();
   const RAIN_PAL = [[15,[110,185,255,150]],[25,[40,135,255,200]],[35,[15,80,215,225]],[45,[255,170,0,235]],[Infinity,[225,30,40,245]]];
   const SNOW_RGBA = [175,110,255,210];
   const recolor = {
@@ -993,7 +993,7 @@ const RadarMap = (() => {
     };
     // 실패한 타일은 잠시 뒤 다시 받기 (최대 3번)
     const tries = (fails.get(url) || 0) + 1; fails.set(url, tries);
-    im.onerror = () => { if (tries < 3) setTimeout(() => { procs.delete(url); draw(); }, 1500 * tries); };
+    im.onerror = () => { if (tries < 2) setTimeout(() => { procs.delete(url); draw(); }, 1500); else { dead.add(url); draw(); } };
     im.src = url;
     return null;
   };
@@ -1033,7 +1033,23 @@ const RadarMap = (() => {
           const mins = Math.max(0, (ft - latest) / 60);
           return {iso: new Date(t * 1000).toISOString().slice(0, 19) + "Z", latestIso: S.time, sx: st.vx * mins * 2 ** (z - 6), sy: st.vy * mins * 2 ** (z - 6), fx: st.vx * (ft - latest) / 60 * 2 ** (z - 6), fy: st.vy * (ft - latest) / 60 * 2 ** (z - 6)};
         };
-        const url = (iso, tx, ty) => `${GIBS}${S.layer}/default/${iso}/GoogleMapsCompatible_Level${S.maxZ}/${cz}/${ty}/${((tx % nn) + nn) % nn}.png`;
+        const url = (iso, tx, ty, zz = cz) => { const m = 2 ** zz; return `${GIBS}${S.layer}/default/${iso}/GoogleMapsCompatible_Level${S.maxZ}/${zz}/${ty}/${((tx % m) + m) % m}.png`; };
+        const back = (iso, k) => new Date(Date.parse(iso) - k * 600000).toISOString().slice(0, 19) + "Z";
+        // 위성 서버에 빠진 조각이 있으면 10~30분 전 영상으로, 불러오는 중이면 한 단계 낮은 해상도로 채움
+        const drawTile = (iso, tx, ty, dx, dy) => {
+          for (let k = 0; k < 4; k++){
+            const u = url(back(iso, k), tx, ty);
+            if (dead.has(u)) continue;
+            const t = proc(u, S.kind);
+            if (t){ ctx.drawImage(t, tx * sc - x0 + dx, ty * sc - y0 + dy, sc, sc); return true; }
+            break;
+          }
+          if (cz > 0){
+            const p = procs.get(url(iso, tx >> 1, ty >> 1, cz - 1)) || procs.get(url(S.time, tx >> 1, ty >> 1, cz - 1));
+            if (p){ ctx.drawImage(p, (tx & 1) * 128, (ty & 1) * 128, 128, 128, tx * sc - x0 + dx, ty * sc - y0 + dy, sc, sc); return true; }
+          }
+          return false;
+        };
         const tiles = (sh, fn) => {
           for (let ty = Math.floor((y0 - sh.y) / sc); ty <= Math.floor((y0 - sh.y + H) / sc); ty++){
             if (ty < 0 || ty >= nn) continue;
@@ -1044,10 +1060,8 @@ const RadarMap = (() => {
         if (cur){
           const a = satAt(cur.time);
           tiles({x: a.sx, y: a.sy}, (tx, ty) => {
-            let t = proc(url(a.iso, tx, ty), S.kind), dx = a.sx, dy = a.sy;
             // 아직 못 받은 시각이면 최신 영상을 이동시켜 대신 그림 (깜빡임 방지)
-            if (!t && a.iso !== a.latestIso){ t = proc(url(a.latestIso, tx, ty), S.kind); dx = a.fx; dy = a.fy; }
-            if (t) ctx.drawImage(t, tx * sc - x0 + dx, ty * sc - y0 + dy, sc, sc);
+            if (!drawTile(a.iso, tx, ty, a.sx, a.sy) && a.iso !== a.latestIso) drawTile(a.latestIso, tx, ty, a.fx, a.fy);
           });
           // 다음 프레임 영상 미리 받기
           const nx = st.frames[idx + 1] || (timer && st.frames[0]);
