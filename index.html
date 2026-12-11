@@ -62,6 +62,8 @@
 .hero-ic{font-size:56px;line-height:1;filter:drop-shadow(0 4px 10px rgba(0,0,0,.15))}
 .hero-cond{font-size:18px;font-weight:600;margin-top:6px}
 .hero-hl{font-size:14px;opacity:.92;margin-top:2px}
+.hero-radar{font-size:12px;margin-top:10px;padding:6px 10px;border-radius:10px;background:rgba(255,255,255,.16);display:inline-block}
+.hero-radar:empty{display:none}
 .hero-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:18px}
 .hstat{background:rgba(255,255,255,.16);border-radius:14px;padding:10px 12px;backdrop-filter:blur(4px)}
 .hstat .l{font-size:12px;opacity:.9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -197,6 +199,7 @@ details.card[open] summary::after{transform:rotate(-90deg)}
     <div class="hero-main"><div class="hero-temp" id="wx-temp">--°</div><div class="hero-ic" id="wx-ic"></div></div>
     <div class="hero-cond" id="wx-cond">&nbsp;</div>
     <div class="hero-hl" id="wx-hl">&nbsp;</div>
+    <div class="hero-radar" id="wx-radar"></div>
     <div class="hero-stats" id="wx-tiles"></div>
   </section>
 
@@ -248,7 +251,7 @@ details.card[open] summary::after{transform:rotate(-90deg)}
         <li>기상청 공식 강수확률과 정의가 달라 수치가 다를 수 있습니다. 중요한 일정은 <a href="https://www.weather.go.kr" target="_blank" rel="noopener">기상청</a> 예보도 함께 확인하세요.</li>
       </ul>
     </details>
-    날씨 데이터: <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo.com</a> (CC BY 4.0) · 지역명: <a href="https://www.bigdatacloud.com/" target="_blank" rel="noopener">BigDataCloud</a> · 업데이트 <span id="wx-upd">-</span>
+    날씨 데이터: <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo.com</a> (CC BY 4.0) · 지역명: <a href="https://www.bigdatacloud.com/" target="_blank" rel="noopener">BigDataCloud</a> · 레이더: <a href="https://www.rainviewer.com/" target="_blank" rel="noopener">RainViewer</a> · 업데이트 <span id="wx-upd">-</span>
   </div>
 </div>
 
@@ -267,6 +270,8 @@ const DET_MODELS = [
 ];
 const ENS_NAME = k => k.includes("ecmwf") ? "ECMWF (유럽)" : k.includes("gefs")||k.includes("gfs") ? "GFS (미국)"
   : k.includes("icon") ? "ICON (독일)" : k.includes("gem") ? "GEM (캐나다)" : k;
+// 현재 날씨 합의에 쓰는 결정론 모델
+const CONS_MODELS = ["jma_msm","ecmwf_ifs","gfs_seamless","icon_seamless","ukmo_seamless","gem_seamless"];
 const VARS = ["precipitation","temperature_2m","snowfall","wind_speed_10m","cloud_cover"];
 const TH = {rainDay:1.0, rainHour:0.1, snowDay:0.5, wind:10, cloud:70};
 
@@ -453,7 +458,7 @@ const seqColor = p => { const s = ["--seq-0","--seq-1","--seq-2","--seq-3","--se
 const isDark = () => matchMedia("(prefers-color-scheme: dark)").matches && document.documentElement.dataset.theme !== "light";
 
 /* ---------- 화면 ---------- */
-function render(a, det, cur, todayStr){
+function render(a, det, cur, cons, radar, todayStr){
   const {days, hours} = a;
   const todayIdx = days.findIndex(d => d.date === todayStr);
   const view = days.slice(todayIdx < 0 ? 0 : todayIdx);
@@ -467,9 +472,31 @@ function render(a, det, cur, todayStr){
   // 히어로
   const c = cur && cur.current;
   const nowT = c ? c.temperature_2m : hours[0].t50;
-  let cond, group, day;
-  if (c) { [cond, group] = WMO(c.weather_code); day = !!c.is_day; }
-  else { day = !isNight(hours[0].time); const ic = hourIcon(hours[0], !day); group = ic === "☀️" || ic === "🌙" ? "clear" : ic === "⛅" ? "partly" : ic === "☁️" ? "cloudy" : ic === "❄️" ? "snow" : "rain"; cond = {clear:"맑음",partly:"구름 조금",cloudy:"흐림",snow:"눈",rain:"비"}[group]; }
+  const day = c ? !!c.is_day : !isNight(hours[0].time);
+  // 현재 날씨 = 여러 모델의 합의 + 실시간 레이더 (모델 하나만 믿지 않음)
+  let cond, group;
+  const ch = cons && cons.hourly, votes = [], clouds = [];
+  const ci = ch ? ch.time.findIndex(s => s.slice(0,13) === hours[0].time.slice(0,13)) : -1;
+  if (ci >= 0) CONS_MODELS.forEach(m => {
+    const code = ch[`weather_code_${m}`]?.[ci], cl = ch[`cloud_cover_${m}`]?.[ci], pr = ch[`precipitation_${m}`]?.[ci];
+    if (code == null && cl == null) return;
+    if (cl != null) clouds.push(cl);
+    votes.push((pr != null && pr > 0) || (code != null && code >= 51));
+  });
+  const wetShare = votes.length ? votes.filter(Boolean).length / votes.length : 0;
+  const cloudMed = clouds.length ? pct(clouds,.5) : hours[0].c50;
+  const cold = nowT <= 1;
+  if (radar && radar.wet){ group = cold ? "snow" : "rain"; cond = cold ? "눈" : "비"; }
+  else if (wetShare >= .5){ group = cold ? "snow" : "rain"; cond = cold ? "약한 눈 가능" : "약한 비 가능"; }
+  else if (cloudMed >= 75){ group = "cloudy"; cond = "흐림"; }
+  else if (cloudMed >= 35){ group = "partly"; cond = "구름 조금"; }
+  else if (c){ [cond, group] = WMO(c.weather_code); if (group !== "fog" && group !== "clear") { group = "clear"; cond = "맑음"; } }
+  else { group = "clear"; cond = "맑음"; }
+  const nModels = votes.length;
+  $("wx-radar").innerHTML = radar
+    ? (radar.wet ? `📡 실시간 레이더(${radar.age}분 전): <b>현재 위치 근처에 ${cold ? "눈" : "비"}구름 감지</b>` : `📡 실시간 레이더(${radar.age}분 전): 근처에 비구름 없음`)
+      + (nModels ? ` · 모델 ${nModels}개 중 ${votes.filter(Boolean).length}개가 비 예상` : "")
+    : (nModels ? `모델 ${nModels}개 중 ${votes.filter(Boolean).length}개가 지금 비 예상 · 구름 ${Math.round(cloudMed)}%` : "");
   const hero = $("wx-hero");
   hero.className = "hero sky-" + group + (group === "clear" || group === "partly" ? (day ? "-day" : "-night") : "");
   $("wx-temp").textContent = Math.round(nowT) + "°";
@@ -703,6 +730,31 @@ function tempChart(el, hours){
     `80% 범위 ${h.t10.toFixed(1)}° ~ ${h.t90.toFixed(1)}°`);
 }
 
+/* ---------- 실시간 레이더 (RainViewer) ---------- */
+// 현재 위치 주변 약 7km 범위의 레이더 픽셀을 읽어 비구름 유무를 판단
+async function radarNow(lat, lon){
+  try{
+    const d = await fetch("https://api.rainviewer.com/public/weather-maps.json").then(r => r.json());
+    const fr = d.radar && d.radar.past && d.radar.past[d.radar.past.length - 1];
+    if (!fr) return null;
+    const z = 7, n = 2 ** z, xt = (lon + 180) / 360 * n;
+    const yt = (1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) / 2 * n;
+    const x = Math.floor(xt), y = Math.floor(yt), px = Math.floor((xt - x) * 256), py = Math.floor((yt - y) * 256);
+    const img = new Image(); img.crossOrigin = "anonymous";
+    await new Promise((res, rej) => {
+      img.onload = res; img.onerror = rej; setTimeout(rej, 8000);
+      img.src = `${d.host}${fr.path}/256/${z}/${x}/${y}/2/0_0.png`;
+    });
+    const cv = document.createElement("canvas"); cv.width = cv.height = 256;
+    const g = cv.getContext("2d", {willReadFrequently:true}); g.drawImage(img, 0, 0);
+    const R = 3, x0 = Math.max(0, px - R), y0 = Math.max(0, py - R);
+    const px_ = g.getImageData(x0, y0, Math.min(256, px + R + 1) - x0, Math.min(256, py + R + 1) - y0).data;
+    let hit = 0, tot = 0, maxA = 0;
+    for (let i = 3; i < px_.length; i += 4){ tot++; if (px_[i] > 0){ hit++; maxA = Math.max(maxA, px_[i]); } }
+    return {wet: hit / tot >= .3, share: hit / tot, age: Math.max(0, Math.round((Date.now() / 1000 - fr.time) / 60))};
+  }catch(e){ return null; }
+}
+
 /* ---------- 불러오기 ---------- */
 let reqId = 0;
 async function load(){
@@ -712,15 +764,16 @@ async function load(){
   const ensUrl = `https://ensemble-api.open-meteo.com/v1/ensemble?${q}&hourly=${VARS.join(",")}&models=${ENS_MODELS}&wind_speed_unit=ms&forecast_days=16`;
   const detUrl = `https://api.open-meteo.com/v1/forecast?${q}&hourly=temperature_2m,precipitation&models=${DET_MODELS.map(m=>m[0]).join(",")}&forecast_days=8`;
   const curUrl = `https://api.open-meteo.com/v1/forecast?${q}&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day&daily=sunrise,sunset&wind_speed_unit=ms&forecast_days=16`;
+  const consUrl = `https://api.open-meteo.com/v1/forecast?${q}&hourly=weather_code,cloud_cover,precipitation&models=${CONS_MODELS.join(",")}&forecast_days=2`;
   const getJson = u => fetch(u).then(r => r.json()).then(d => d.error ? null : d).catch(() => null);
   try{
-    const [ens, det, cur] = await Promise.all([fetch(ensUrl).then(r => r.json()), getJson(detUrl), getJson(curUrl)]);
+    const [ens, det, cur, cons, radar] = await Promise.all([fetch(ensUrl).then(r => r.json()), getJson(detUrl), getJson(curUrl), getJson(consUrl), radarNow(loc.lat, loc.lon)]);
     if (my !== reqId) return;
     if (ens.error) throw new Error(ens.reason || "API 오류");
     const a = analyze(ens);
     if (!a.days.length || !a.hours.length) throw new Error("이 위치의 앙상블 데이터가 없습니다.");
     const todayStr = new Date(Date.now() + ens.utc_offset_seconds*1000).toISOString().slice(0,10);
-    render(a, det, cur, todayStr);
+    render(a, det, cur, cons, radar, todayStr);
     $("wx-status").hidden = true; $("wx-body").hidden = false;
     $("wx-upd").textContent = new Date().toLocaleString("ko-KR", {month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit"}) + ` · 시나리오 ${a.memberCount}개`;
   }catch(e){
