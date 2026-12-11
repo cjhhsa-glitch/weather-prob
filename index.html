@@ -84,7 +84,8 @@ details.card[open] summary::after{transform:rotate(-90deg)}
 
 /* 레이더 지도 */
 .rmap{position:relative;height:300px;border-radius:14px;overflow:hidden;background:#e8ecf1}
-.rmap canvas{width:100%;height:100%;display:block}
+.rmap canvas{width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+.rmap canvas:active{cursor:grabbing}
 .rm-time{position:absolute;left:10px;top:10px;background:rgba(255,255,255,.94);padding:4px 10px;border-radius:999px;font-size:13px;font-weight:700;color:#1a1d23;box-shadow:0 1px 4px rgba(0,0,0,.12)}
 .rm-time.fc{background:#fff1dc;color:#b45309}
 .rm-zoom{position:absolute;right:10px;top:10px;display:flex;flex-direction:column;gap:4px}
@@ -955,7 +956,7 @@ const RadarMap = (() => {
     return im;
   };
   // 레이더·구름 타일을 내려받아 색을 다시 칠한 캔버스로 보관
-  const procs = new Map();
+  const procs = new Map(), fails = new Map();
   const RAIN_PAL = [[15,[110,185,255,150]],[25,[40,135,255,200]],[35,[15,80,215,225]],[45,[255,170,0,235]],[Infinity,[225,30,40,245]]];
   const SNOW_RGBA = [175,110,255,210];
   const recolor = {
@@ -968,11 +969,18 @@ const RadarMap = (() => {
         d[i] = c[0]; d[i+1] = c[1]; d[i+2] = c[2]; d[i+3] = c[3];
       }
     },
+    // 가시광선 영상(낮): 햇빛을 반사하는 구름이 밝음 → 낮은 구름·안개까지 보임
+    vis(d){
+      for (let i = 0; i < d.length; i += 4){
+        const a = Math.max(0, Math.min(1, (d[i] * visGain - 75) / 95)) * .9 * (d[i+3] / 255);
+        d[i] = d[i+1] = d[i+2] = 255; d[i+3] = Math.round(a * 255);
+      }
+    },
     // 적외선 영상: 차가울수록(밝을수록) 높은 구름 → 흰색 반투명으로
     cloud(d){
       for (let i = 0; i < d.length; i += 4){
         const r = d[i], g = d[i+1], b = d[i+2], sat = Math.max(r, g, b) - Math.min(r, g, b), lum = (r + g + b) / 3;
-        const a = sat >= 20 ? .92 : Math.max(0, Math.min(1, (lum - 140) / 50)) * .85;
+        const a = sat >= 20 ? .92 : Math.max(0, Math.min(1, (lum - 128) / 55)) * .85;
         d[i] = d[i+1] = d[i+2] = 255; d[i+3] = Math.round(a * 255);
       }
     }
@@ -986,10 +994,13 @@ const RadarMap = (() => {
       const g = c.getContext("2d", {willReadFrequently:true}); g.drawImage(im, 0, 0);
       try { const id = g.getImageData(0, 0, 256, 256); recolor[kind](id.data); g.putImageData(id, 0, 0); procs.set(url, c); draw(); } catch(e){}
     };
+    // 실패한 타일은 잠시 뒤 다시 받기 (최대 3번)
+    const tries = (fails.get(url) || 0) + 1; fails.set(url, tries);
+    im.onerror = () => { if (tries < 3) setTimeout(() => { procs.delete(url); draw(); }, 1500 * tries); };
     im.src = url;
     return null;
   };
-  let showCloud = true;
+  let showCloud = true, panX = 0, panY = 0, visGain = 1;
   const wx = (lon, zz) => (lon + 180) / 360 * 256 * 2 ** zz;
   const wy = (lat, zz) => (1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) / 2 * 256 * 2 ** zz;
   const hhmm = t => new Date((t + st.offset) * 1000).toISOString().slice(11, 16);
@@ -1002,7 +1013,7 @@ const RadarMap = (() => {
       if (!W || !H) return;
       if (cv.width !== W * dpr || cv.height !== H * dpr){ cv.width = W * dpr; cv.height = H * dpr; }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
-      const n = 2 ** z, x0 = wx(st.lon, z) - W / 2, y0 = wy(st.lat, z) - H / 2;
+      const n = 2 ** z, x0 = wx(st.lon, z) + panX * n - W / 2, y0 = wy(st.lat, z) + panY * n - H / 2;
       const each = (size, zz, fn) => {
         const nn = 2 ** zz, sc = size;
         for (let ty = Math.floor(y0 / sc); ty <= Math.floor((y0 + H) / sc); ty++){
@@ -1018,12 +1029,12 @@ const RadarMap = (() => {
       });
       ctx.filter = "none";
       // 위성 구름 (최대 6단계)
-      if (showCloud && st.satTime){
-        const cz = Math.min(z, 6), sc = 256 * 2 ** (z - cz), nn = 2 ** cz;
+      if (showCloud && st.sat){
+        const S = st.sat, cz = Math.min(z, S.maxZ), sc = 256 * 2 ** (z - cz), nn = 2 ** cz;
         for (let ty = Math.floor(y0 / sc); ty <= Math.floor((y0 + H) / sc); ty++){
           if (ty < 0 || ty >= nn) continue;
           for (let tx = Math.floor(x0 / sc); tx <= Math.floor((x0 + W) / sc); tx++){
-            const t = proc(`https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/Himawari_AHI_Band13_Clean_Infrared/default/${st.satTime}/GoogleMapsCompatible_Level6/${cz}/${ty}/${((tx % nn) + nn) % nn}.png`, "cloud");
+            const t = proc(`${GIBS}${S.layer}/default/${S.time}/GoogleMapsCompatible_Level${S.maxZ}/${cz}/${ty}/${((tx % nn) + nn) % nn}.png`, S.kind);
             if (t) ctx.drawImage(t, tx * sc - x0, ty * sc - y0, sc, sc);
           }
         }
@@ -1047,7 +1058,7 @@ const RadarMap = (() => {
         tLabel.classList.toggle("fc", !!f.lead);
       }
       // 이동 방향 화살표
-      const cx = W / 2, cy = H / 2;
+      const cx = W / 2 - panX * n, cy = H / 2 - panY * n;
       if (st.speed >= 3){
         const len = 46, ang = Math.atan2(st.vy, st.vx), ex = cx + Math.cos(ang) * len, ey = cy + Math.sin(ang) * len;
         ctx.strokeStyle = "rgba(26,29,35,.75)"; ctx.fillStyle = "rgba(26,29,35,.75)"; ctx.lineWidth = 2.5;
@@ -1076,8 +1087,19 @@ const RadarMap = (() => {
   };
   playBtn.onclick = () => timer ? stop() : play();
   slider.oninput = () => { stop(); show(+slider.value); };
-  $("rm-in").onclick = () => { z = Math.min(9, z + 1); draw(); };
+  $("rm-in").onclick = () => { z = Math.min(10, z + 1); draw(); };
   $("rm-out").onclick = () => { z = Math.max(4, z - 1); draw(); };
+  // 끌어서 이동 (두 번 누르면 내 위치로)
+  let drag = null;
+  cv.addEventListener("pointerdown", e => { drag = {x: e.clientX, y: e.clientY}; cv.setPointerCapture(e.pointerId); });
+  cv.addEventListener("pointermove", e => {
+    if (!drag) return;
+    panX -= (e.clientX - drag.x) / 2 ** z; panY -= (e.clientY - drag.y) / 2 ** z;
+    drag = {x: e.clientX, y: e.clientY}; draw();
+  });
+  const endDrag = () => { drag = null; };
+  cv.addEventListener("pointerup", endDrag); cv.addEventListener("pointercancel", endDrag);
+  cv.addEventListener("dblclick", () => { panX = panY = 0; draw(); });
   window.addEventListener("resize", draw);
   if (!visible){
     new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)){ visible = true; draw(); } }).observe(el);
@@ -1089,16 +1111,32 @@ const RadarMap = (() => {
   $("rm-cloud").onclick = () => { showCloud = !showCloud; $("rm-cloud").setAttribute("aria-pressed", showCloud); draw(); };
 
   // NASA GIBS에서 가장 최근 위성 영상 시각 찾기 (응답 헤더 layer-time-actual)
-  let satCache = null;
-  async function findSatTime(){
-    if (satCache && Date.now() - satCache.at < 10 * 60 * 1000) return satCache.t;
+  const GIBS = "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/";
+  const SAT = {
+    vis: {layer: "Himawari_AHI_Band3_Red_Visible_1km", maxZ: 7, kind: "vis", name: "가시광선"},
+    ir:  {layer: "Himawari_AHI_Band13_Clean_Infrared", maxZ: 6, kind: "cloud", name: "적외선"}
+  };
+  // 태양 고도(도) — 낮이면 가시광선 영상을 씀
+  const sunElev = (lat, lon, ms) => {
+    const d = ms / 864e5 - 10957.5, g = (357.529 + .98560028 * d) * Math.PI / 180;
+    const q = 280.459 + .98564736 * d, L = (q + 1.915 * Math.sin(g) + .02 * Math.sin(2 * g)) * Math.PI / 180;
+    const e = (23.439 - 3.6e-7 * d) * Math.PI / 180, dec = Math.asin(Math.sin(e) * Math.sin(L));
+    const ra = Math.atan2(Math.cos(e) * Math.sin(L), Math.cos(L));
+    const gmst = (18.697374558 + 24.06570982441908 * d) % 24;
+    const ha = (gmst * 15 + lon) * Math.PI / 180 - ra, la = lat * Math.PI / 180;
+    return Math.asin(Math.sin(la) * Math.sin(dec) + Math.cos(la) * Math.cos(dec) * Math.cos(ha)) * 180 / Math.PI;
+  };
+  const satCache = {};
+  async function findSatTime(S){
+    const c = satCache[S.layer];
+    if (c && Date.now() - c.at < 10 * 60 * 1000) return c.t;
     let t = Math.floor((Date.now() / 1000 - 40 * 60) / 600) * 600;
     for (let k = 0; k < 8; k++, t -= 600){
       const iso = new Date(t * 1000).toISOString().slice(0, 19) + "Z";
       try{
-        const r = await fetch(`https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/Himawari_AHI_Band13_Clean_Infrared/default/${iso}/GoogleMapsCompatible_Level6/2/1/3.png`);
+        const r = await fetch(`${GIBS}${S.layer}/default/${iso}/GoogleMapsCompatible_Level${S.maxZ}/2/1/3.png`);
         const act = r.headers.get("layer-time-actual");
-        if (r.ok && act){ satCache = {t: act, at: Date.now()}; return act; }
+        if (r.ok && act){ satCache[S.layer] = {t: act, at: Date.now()}; return act; }
       }catch(e){ return null; }
     }
     return null;
@@ -1110,17 +1148,26 @@ const RadarMap = (() => {
         const d = await fetch("https://api.rainviewer.com/public/weather-maps.json").then(r => r.json());
         const past = d.radar.past || []; if (!past.length) return;
         const last = past[past.length - 1];
-        const satTime = await findSatTime();
+        let sat = null;
+        for (const S of sunElev(lat, lon, Date.now() - 60 * 60 * 1000) > 12 && sunElev(lat, lon, Date.now()) > 12 ? [SAT.vis, SAT.ir] : [SAT.ir]){
+          const t = await findSatTime(S);
+          if (t){
+            sat = {...S, time: t};
+            // 해가 낮으면 영상이 어두우므로 태양 고도로 밝기 보정
+            if (S.kind === "vis") visGain = 1 / Math.max(.22, Math.sin(sunElev(lat, lon, Date.parse(t)) * Math.PI / 180));
+            break;
+          }
+        }
         const frames = past.filter(f => (last.time - f.time) % 1200 === 0).map(f => ({time:f.time, path:f.path}));
         const lastObs = frames.length - 1;
         if (nc && !nc.still) [30, 60, 90].forEach(L => frames.push({time: last.time + L * 60, path: last.path, lead: L}));
         const keepIdx = st && st.lat === lat && st.lon === lon ? idx === st.frames.length - 1 || idx === st.lastObs ? null : idx : null;
-        st = {lat, lon, offset, host: d.host, frames, lastObs, satTime, vx: nc ? nc.vx : 0, vy: nc ? nc.vy : 0, speed: nc && !nc.still ? nc.speed : 0};
+        st = {lat, lon, offset, host: d.host, frames, lastObs, sat, vx: nc ? nc.vx : 0, vy: nc ? nc.vy : 0, speed: nc && !nc.still ? nc.speed : 0};
         slider.max = frames.length - 1;
         $("rm-note").textContent = (nc && !nc.still
           ? `비구름이 ${nc.dir} 시속 ${Math.round(nc.speed)}km로 이동 중 · 주황색 시각은 이동을 연장한 예측`
           : "주변에 비구름이 적어 이동 예측은 표시하지 않아요")
-          + (satTime ? ` · 구름은 히마와리 위성 ${hhmm(Date.parse(satTime) / 1000)} 영상(약 1시간 지연)` : "");
+          + (sat ? ` · 구름은 히마와리 위성 ${sat.name} 영상 ${hhmm(Date.parse(sat.time) / 1000)}(약 1시간 지연)${sat.kind === "cloud" ? ", 밤에는 낮은 구름이 덜 보여요" : ""}` : "");
         if (!timer) show(keepIdx ?? lastObs);
       }catch(e){}
     }
