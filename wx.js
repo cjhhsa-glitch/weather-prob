@@ -174,7 +174,7 @@ function analyze(ens){
   let start = t.findIndex(s => s.slice(0,13) >= nowLocal); if (start < 0) start = 0;
   const hours = [];
   for (let i = start; i < Math.min(t.length, start + 72); i++){ const h = hourStat(i); if (h) hours.push(h); }
-  return {days, hours, hoursOfDay, models, memberCount: members.length};
+  return {days, hours, hoursOfDay, models, memberCount: members.length, offset: ens.utc_offset_seconds};
 }
 
 /* ---------- 아이콘·문구 ---------- */
@@ -237,7 +237,23 @@ function render(a, det, cur, cons, radar, todayStr){
   const wetShare = votes.length ? votes.filter(Boolean).length / votes.length : 0;
   const cloudMed = clouds.length ? pct(clouds,.5) : hours[0].c50;
   const cold = nowT <= 1;
-  let rl = null;
+  let rl = null, nc = null;
+  // 레이더 예측: 해당 시간(중간 시점)이 레이더 영상 시각부터 몇 분 뒤인지 계산
+  const leadOf = h => (Date.parse(h.time + ":00Z") / 1000 - a.offset - nc.frameTime) / 60 + 30;
+  const ncAt = h => {
+    if (!nc || h.time.slice(0,13) === hours[0].time.slice(0,13)) return null;
+    const lead = leadOf(h); if (lead <= 0 || lead > 150) return null;
+    const f = nc.at(lead); return f ? {...f, lead: Math.round(lead)} : null;
+  };
+  const ncSummary = () => {
+    if (!nc) return "";
+    for (let L = 10; L <= 120; L += 10){
+      const f = nc.at(L); if (!f) return "";
+      if (rl && !f.wet) return ` · 레이더 예측: <b>약 ${L}분 뒤 그칠 듯</b>`;
+      if (!rl && f.wet) return ` · 레이더 예측: <b>약 ${L}분 뒤 ${f.level.name} 시작 가능</b>`;
+    }
+    return rl ? " · 레이더 예측: 2시간 안에는 계속될 듯" : " · 레이더 예측: 2시간 안에 다가오는 비구름 없음";
+  };
   // 현재 날씨 카드 그리기 (레이더가 갱신되면 이것만 다시 호출)
   const paintNow = () => {
   rl = radar && radar.wet ? (radar.level || precipLevel(10, cold)) : null;
@@ -251,7 +267,7 @@ function render(a, det, cur, cons, radar, todayStr){
   const nModels = votes.length;
   $("wx-radar").innerHTML = radar
     ? (rl ? `📡 실시간 레이더(${age}분 전): <b>현재 위치에 ${rl.name}</b> (${rl.rate})` : `📡 실시간 레이더(${age}분 전): 근처에 비구름 없음`)
-      + (nModels ? ` · 모델 ${nModels}개 중 ${votes.filter(Boolean).length}개가 비 예상` : "")
+      + ncSummary() + (nModels ? ` · 모델 ${nModels}개 중 ${votes.filter(Boolean).length}개가 비 예상` : "")
     : (nModels ? `모델 ${nModels}개 중 ${votes.filter(Boolean).length}개가 지금 비 예상 · 구름 ${Math.round(cloudMed)}%` : "");
   const hero = $("wx-hero");
   hero.className = "hero sky-" + group + (group === "clear" || group === "partly" ? (day ? "-day" : "-night") : "");
@@ -277,21 +293,24 @@ function render(a, det, cur, cons, radar, todayStr){
   const hourByTime = {};
   const nowKey = hours[0].time.slice(0,13);
   const radarAt = h => rl && h.time.slice(0,13) === nowKey ? rl : null;
-  const cell = (h, lab, cls) => { hourByTime[h.time] = h; const r = radarAt(h); return `<div class="hcell${cls}" data-time="${h.time}" role="button" tabindex="0" aria-pressed="false" title="눌러서 자세히 보기">
+  const cell = (h, lab, cls) => { hourByTime[h.time] = h; const f = ncAt(h), r = radarAt(h) || (f && f.wet ? {...f.level, name: "📡" + f.level.name} : null); return `<div class="hcell${cls}" data-time="${h.time}" role="button" tabindex="0" aria-pressed="false" title="눌러서 자세히 보기">
       <div class="t">${lab}</div><div class="i">${r ? r.icon : hourIcon(h, isNight(h.time))}</div>
       <div class="p">${r ? r.name : h.prob >= .1 ? fmtP(h.prob) : ""}</div><div class="c">${Math.round(h.t50)}°</div></div>`; };
   const ICON_TEXT = {"☀️":"맑음","🌙":"맑음","⛅":"구름 조금","☁️":"흐림","🌦️":"비 올 수도 있음","🌧️":"비","❄️":"눈"};
   // 시간 상세 패널 내용
   const hourDetail = h => {
-    const r = radarAt(h), hr = +h.time.slice(11,13);
-    const ic = r ? r.icon : hourIcon(h, isNight(h.time));
+    const r = radarAt(h), f = ncAt(h), hr = +h.time.slice(11,13);
+    const ic = r ? r.icon : f && f.wet ? f.level.icon : hourIcon(h, isNight(h.time));
     const snowy = h.t50 <= 1;
     const condText = r ? `지금 ${r.name} 관측 중 (레이더)`
+      : f && f.wet ? `레이더 예측: ${f.level.name} 가능`
       : h.prob >= .25 ? `${amountName(Math.max(h.pmed, h.p90 / 2), snowy)} 가능`
       : ICON_TEXT[ic] || "";
     const L = dayLabel(h.time.slice(0,10), Math.round((new Date(h.time.slice(0,10)) - new Date(todayStr)) / 864e5));
     const item = (k, v, sub) => `<div class="hd-item"><div class="k">${k}</div><div class="v">${v}</div>${sub ? `<div class="s">${sub}</div>` : ""}</div>`;
     const items = [
+      ...(f ? [item("📡 레이더 예측", f.wet ? f.level.name : "비구름 없음",
+        `${nc.still ? "주변에 비구름이 적어 이동 계산 생략" : `비구름 ${nc.dir} 시속 ${Math.round(nc.speed)}km`} · 정확도 ${f.lead <= 60 ? "보통" : "낮음"}`)] : []),
       ...(r ? [item("📡 레이더 관측", r.name, `${r.rate} · ${Math.max(0, Math.round((Date.now() / 1000 - radar.frameTime) / 60))}분 전`)] : []),
       item("🌡️ 기온", `${h.t50.toFixed(1)}°`, `80% 범위 ${h.t10.toFixed(1)}° ~ ${h.t90.toFixed(1)}°`),
       item("☔ 비·눈 확률", fmtP(h.prob), `${h.n}개 시나리오 중 ${Math.round(h.prob*h.n)}개`),
@@ -329,11 +348,13 @@ function render(a, det, cur, cons, radar, todayStr){
 
   // 레이더만 다시 읽어 현재 날씨 카드와 '지금' 칸 갱신
   nowRefresher = async () => {
-    const my = reqId, r = await radarNow(loc.lat, loc.lon);
-    if (my !== reqId || !r) return;
-    radar = r; paintNow();
+    const my = reqId, [r, n] = await Promise.all([radarNow(loc.lat, loc.lon), radarNowcast(loc.lat, loc.lon)]);
+    if (my !== reqId) return;
+    if (r) radar = r;
+    nc = n; paintNow();
+    const until = hours[Math.min(3, hours.length - 1)].time;
     document.querySelectorAll("#wx .hcell[data-time]").forEach(el => {
-      if (el.dataset.time.slice(0,13) !== nowKey) return;
+      if (el.dataset.time.slice(0,13) < nowKey || el.dataset.time > until) return;
       const pressed = el.getAttribute("aria-pressed") === "true";
       const cls = el.className.replace(/^hcell/, "");
       const tmp = document.createElement("div");
@@ -565,6 +586,84 @@ async function radarNow(lat, lon){
   }catch(e){ return null; }
 }
 
+// 숫자 키 버전 (빠른 조회용)
+const RVN = new Map([...RV].map(([k, v]) => [parseInt(k, 16) >>> 0, v]));
+
+/* ---------- 레이더 초단기 예측 (비구름 이동 외삽) ---------- */
+// z=6 타일 3×3(768px, 1px≈2km)을 이어 붙여 반사도 격자로 변환
+async function radarGrid(host, path, z, tx, ty){
+  const cv = document.createElement("canvas"); cv.width = cv.height = 768;
+  const g = cv.getContext("2d", {willReadFrequently:true}), n = 2 ** z;
+  await Promise.all([...Array(9)].map((_, k) => {
+    const ix = k % 3 - 1, iy = Math.floor(k / 3) - 1, x = ((tx + ix) % n + n) % n, y = ty + iy;
+    if (y < 0 || y >= n) return null;
+    return new Promise(res => {
+      const im = new Image(); im.crossOrigin = "anonymous";
+      im.onload = () => { g.drawImage(im, (ix + 1) * 256, (iy + 1) * 256); res(); };
+      im.onerror = res; setTimeout(res, 8000);
+      im.src = `${host}${path}/256/${z}/${x}/${y}/2/0_0.png`;
+    });
+  }));
+  const d = g.getImageData(0, 0, 768, 768).data;
+  const dbz = new Float32Array(768 * 768).fill(-99), snow = new Uint8Array(768 * 768);
+  for (let p = 0, i = 0; p < dbz.length; p++, i += 4){
+    if (!d[i+3]) continue;
+    const e = RVN.get(((d[i] << 24) | (d[i+1] << 16) | (d[i+2] << 8) | d[i+3]) >>> 0);
+    if (e){ dbz[p] = e.dbz; snow[p] = e.snow ? 1 : 0; } else dbz[p] = 0;
+  }
+  return {dbz, snow};
+}
+// 이전 영상(a)이 나중 영상(b)에서 얼마나 이동했는지 블록 매칭으로 찾기
+function radarMotion(a, b, cx, cy, S){
+  const H = 80, step = 2, pts = [];
+  for (let y = cy - H; y <= cy + H; y += step) for (let x = cx - H; x <= cx + H; x += step) pts.push(y * 768 + x);
+  let echo = 0; for (const p of pts) if (a[p] > -99 || b[p] > -99) echo++;
+  if (echo < 30) return null;   // 주변에 비구름이 거의 없으면 이동 계산 불가
+  const val = v => v > -99 ? v + 15 : 0;
+  let best = null;
+  for (let sy = -S; sy <= S; sy++) for (let sx = -S; sx <= S; sx++){
+    const off = sy * 768 + sx; let c = 0, n = 0;
+    for (const p of pts){ const va = val(a[p]), vb = val(b[p + off]); if (va || vb){ c += Math.abs(va - vb); n++; } }
+    if (!n) continue;
+    const cost = c / n + 0.02 * (sx * sx + sy * sy);   // 같은 값이면 작은 이동을 선호
+    if (!best || cost < best.cost) best = {sx, sy, cost};
+  }
+  return best;
+}
+async function radarNowcast(lat, lon){
+  try{
+    const d = await fetch("https://api.rainviewer.com/public/weather-maps.json").then(r => r.json());
+    const past = d.radar && d.radar.past; if (!past || past.length < 2) return null;
+    const fb = past[past.length - 1];
+    const fa = past.find(f => f.time === fb.time - 1800) || past[Math.max(0, past.length - 4)];
+    const dt = (fb.time - fa.time) / 60; if (dt <= 0) return null;
+    const z = 6, n = 2 ** z, xt = (lon + 180) / 360 * n;
+    const yt = (1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) / 2 * n;
+    const tx = Math.floor(xt), ty = Math.floor(yt);
+    const cx = 256 + Math.floor((xt - tx) * 256), cy = 256 + Math.floor((yt - ty) * 256);
+    const [A, B] = await Promise.all([radarGrid(d.host, fa.path, z, tx, ty), radarGrid(d.host, fb.path, z, tx, ty)]);
+    const kmPx = 40075 * Math.cos(lat * Math.PI / 180) / (256 * n);
+    const S = Math.min(30, Math.ceil(120 / 60 * dt / kmPx));   // 최대 시속 120km까지 탐색
+    const m = radarMotion(A.dbz, B.dbz, cx, cy, S) || {sx:0, sy:0, none:true};
+    const vx = m.sx / dt, vy = m.sy / dt;                        // 분당 픽셀
+    const speed = Math.hypot(vx, vy) * kmPx * 60;
+    const dirs = ["동","북동","북","북서","서","남서","남","남동"];
+    const dir = speed < 3 ? "거의 정지" : dirs[Math.round(((Math.atan2(-vy, vx) * 180 / Math.PI) + 360) % 360 / 45) % 8] + "쪽으로";
+    // lead분 뒤 현재 위치: 지금 위치에서 이동 반대 방향(상류)의 비구름이 도착
+    const at = lead => {
+      const x = Math.round(cx - vx * lead), y = Math.round(cy - vy * lead), R = 2;
+      if (x - R < 0 || y - R < 0 || x + R >= 768 || y + R >= 768) return null;
+      const vals = []; let tot = 0, nSnow = 0;
+      for (let yy = y - R; yy <= y + R; yy++) for (let xx = x - R; xx <= x + R; xx++){
+        tot++; const p = yy * 768 + xx; if (B.dbz[p] > -99){ vals.push(B.dbz[p]); nSnow += B.snow[p]; }
+      }
+      const wet = vals.length / tot >= .3;
+      return {wet, level: wet ? precipLevel(pct(vals, .75), nSnow > vals.length / 2) : null};
+    };
+    return {frameTime: fb.time, at, speed, dir, still: !!m.none};
+  }catch(e){ return null; }
+}
+
 /* ---------- 불러오기 ---------- */
 let reqId = 0, nowRefresher = null, lastRadar = 0, lastFull = 0;
 const RADAR_EVERY = 10 * 60 * 1000, FULL_EVERY = 60 * 60 * 1000;
@@ -595,6 +694,7 @@ async function load(){
     const todayStr = new Date(Date.now() + ens.utc_offset_seconds*1000).toISOString().slice(0,10);
     render(a, det, cur, cons, radar, todayStr);
     lastRadar = lastFull = Date.now();
+    if (nowRefresher) nowRefresher();   // 레이더 예측은 화면을 먼저 보여준 뒤 계산
     $("wx-status").hidden = true; $("wx-body").hidden = false;
     $("wx-upd").textContent = new Date().toLocaleString("ko-KR", {month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit"}) + ` · 시나리오 ${a.memberCount}개`;
   }catch(e){
