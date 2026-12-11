@@ -237,7 +237,11 @@ function render(a, det, cur, cons, radar, todayStr){
   const wetShare = votes.length ? votes.filter(Boolean).length / votes.length : 0;
   const cloudMed = clouds.length ? pct(clouds,.5) : hours[0].c50;
   const cold = nowT <= 1;
-  const rl = radar && radar.wet ? (radar.level || precipLevel(10, cold)) : null;
+  let rl = null;
+  // 현재 날씨 카드 그리기 (레이더가 갱신되면 이것만 다시 호출)
+  const paintNow = () => {
+  rl = radar && radar.wet ? (radar.level || precipLevel(10, cold)) : null;
+  const age = radar ? Math.max(0, Math.round((Date.now() / 1000 - radar.frameTime) / 60)) : 0;
   if (rl){ group = rl.snow ? "snow" : (rl.name === "강한 비" || rl.name === "폭우") ? "storm" : "rain"; cond = rl.name; }
   else if (wetShare >= .5){ group = cold ? "snow" : "rain"; cond = cold ? "약한 눈 가능" : "약한 비 가능"; }
   else if (cloudMed >= 75){ group = "cloudy"; cond = "흐림"; }
@@ -246,7 +250,7 @@ function render(a, det, cur, cons, radar, todayStr){
   else { group = "clear"; cond = "맑음"; }
   const nModels = votes.length;
   $("wx-radar").innerHTML = radar
-    ? (rl ? `📡 실시간 레이더(${radar.age}분 전): <b>현재 위치에 ${rl.name}</b> (${rl.rate})` : `📡 실시간 레이더(${radar.age}분 전): 근처에 비구름 없음`)
+    ? (rl ? `📡 실시간 레이더(${age}분 전): <b>현재 위치에 ${rl.name}</b> (${rl.rate})` : `📡 실시간 레이더(${age}분 전): 근처에 비구름 없음`)
       + (nModels ? ` · 모델 ${nModels}개 중 ${votes.filter(Boolean).length}개가 비 예상` : "")
     : (nModels ? `모델 ${nModels}개 중 ${votes.filter(Boolean).length}개가 지금 비 예상 · 구름 ${Math.round(cloudMed)}%` : "");
   const hero = $("wx-hero");
@@ -254,6 +258,8 @@ function render(a, det, cur, cons, radar, todayStr){
   $("wx-temp").textContent = Math.round(nowT) + "°";
   $("wx-ic").textContent = rl ? rl.icon : GROUP_ICON[group][day ? 0 : 1];
   $("wx-cond").textContent = cond;
+  };
+  paintNow();
   $("wx-hl").innerHTML = `최고 ${Math.round(pct(t0.tmax,.5))}° · 최저 ${Math.round(pct(t0.tmin,.5))}°` +
     (c ? ` · 체감 ${Math.round(c.apparent_temperature)}°<br>습도 ${c.relative_humidity_2m}% · 바람 ${c.wind_speed_10m.toFixed(1)}m/s` : "");
 
@@ -286,7 +292,7 @@ function render(a, det, cur, cons, radar, todayStr){
     const L = dayLabel(h.time.slice(0,10), Math.round((new Date(h.time.slice(0,10)) - new Date(todayStr)) / 864e5));
     const item = (k, v, sub) => `<div class="hd-item"><div class="k">${k}</div><div class="v">${v}</div>${sub ? `<div class="s">${sub}</div>` : ""}</div>`;
     const items = [
-      ...(r ? [item("📡 레이더 관측", r.name, `${r.rate} · ${radar.age}분 전`)] : []),
+      ...(r ? [item("📡 레이더 관측", r.name, `${r.rate} · ${Math.max(0, Math.round((Date.now() / 1000 - radar.frameTime) / 60))}분 전`)] : []),
       item("🌡️ 기온", `${h.t50.toFixed(1)}°`, `80% 범위 ${h.t10.toFixed(1)}° ~ ${h.t90.toFixed(1)}°`),
       item("☔ 비·눈 확률", fmtP(h.prob), `${h.n}개 시나리오 중 ${Math.round(h.prob*h.n)}개`),
       item("💧 예상 강수량", h.p90 < 0.05 ? "없음" : h.pmed < 0.05 ? "거의 없음" : `${h.pmed.toFixed(1)}mm`, h.p90 < 0.05 ? "" : `많으면 ${h.p90.toFixed(1)}mm`),
@@ -320,6 +326,22 @@ function render(a, det, cur, cons, radar, todayStr){
     toggleHour(c); return true;
   };
   const isNow = h => h.time.slice(0,13) === hours[0].time.slice(0,13);
+
+  // 레이더만 다시 읽어 현재 날씨 카드와 '지금' 칸 갱신
+  nowRefresher = async () => {
+    const my = reqId, r = await radarNow(loc.lat, loc.lon);
+    if (my !== reqId || !r) return;
+    radar = r; paintNow();
+    document.querySelectorAll("#wx .hcell[data-time]").forEach(el => {
+      if (el.dataset.time.slice(0,13) !== nowKey) return;
+      const pressed = el.getAttribute("aria-pressed") === "true";
+      const cls = el.className.replace(/^hcell/, "");
+      const tmp = document.createElement("div");
+      tmp.innerHTML = cell(hourByTime[el.dataset.time], el.querySelector(".t").textContent, cls);
+      const nu = tmp.firstElementChild; el.replaceWith(nu);
+      if (pressed){ nu.setAttribute("aria-pressed","true"); const box = nu.closest(".hstrip").nextElementSibling; box.innerHTML = hourDetail(hourByTime[nu.dataset.time]); }
+    });
+  };
 
   // 시간별 스트립 (24시간)
   $("wx-hours").innerHTML = hours.slice(0,25).map((h,i) => {
@@ -539,12 +561,22 @@ async function radarNow(lat, lon){
     const wet = hit / tot >= .3;
     // 대표 세기 = 감지된 픽셀 반사도의 상위 25% 값
     const level = wet && dbz.length ? precipLevel(pct(dbz, .75), nSnow > dbz.length / 2) : null;
-    return {wet, level, share: hit / tot, age: Math.max(0, Math.round((Date.now() / 1000 - fr.time) / 60))};
+    return {wet, level, share: hit / tot, frameTime: fr.time};
   }catch(e){ return null; }
 }
 
 /* ---------- 불러오기 ---------- */
-let reqId = 0;
+let reqId = 0, nowRefresher = null, lastRadar = 0, lastFull = 0;
+const RADAR_EVERY = 10 * 60 * 1000, FULL_EVERY = 60 * 60 * 1000;
+// 10분마다 레이더 갱신, 1시간마다 예보 전체 다시 불러오기 (탭이 보일 때만)
+function tick(){
+  if (document.hidden || !loc) return;
+  const now = Date.now();
+  if (lastFull && now - lastFull >= FULL_EVERY) { load(); return; }
+  if (nowRefresher && lastRadar && now - lastRadar >= RADAR_EVERY){ lastRadar = now; nowRefresher(); }
+}
+setInterval(tick, 30 * 1000);
+document.addEventListener("visibilitychange", tick);
 async function load(){
   const my = ++reqId;
   $("wx-status").hidden = false; $("wx-status").className = "wx-status"; $("wx-status").textContent = "약 140개 예보 시나리오를 불러오는 중…";
@@ -562,6 +594,7 @@ async function load(){
     if (!a.days.length || !a.hours.length) throw new Error("이 위치의 앙상블 데이터가 없습니다.");
     const todayStr = new Date(Date.now() + ens.utc_offset_seconds*1000).toISOString().slice(0,10);
     render(a, det, cur, cons, radar, todayStr);
+    lastRadar = lastFull = Date.now();
     $("wx-status").hidden = true; $("wx-body").hidden = false;
     $("wx-upd").textContent = new Date().toLocaleString("ko-KR", {month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit"}) + ` · 시나리오 ${a.memberCount}개`;
   }catch(e){
