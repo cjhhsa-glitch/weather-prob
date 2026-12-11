@@ -237,7 +237,8 @@ function render(a, det, cur, cons, radar, todayStr){
   const wetShare = votes.length ? votes.filter(Boolean).length / votes.length : 0;
   const cloudMed = clouds.length ? pct(clouds,.5) : hours[0].c50;
   const cold = nowT <= 1;
-  if (radar && radar.wet){ group = cold ? "snow" : "rain"; cond = cold ? "눈" : "비"; }
+  const rl = radar && radar.wet ? (radar.level || precipLevel(10, cold)) : null;
+  if (rl){ group = rl.snow ? "snow" : (rl.name === "강한 비" || rl.name === "폭우") ? "storm" : "rain"; cond = rl.name; }
   else if (wetShare >= .5){ group = cold ? "snow" : "rain"; cond = cold ? "약한 눈 가능" : "약한 비 가능"; }
   else if (cloudMed >= 75){ group = "cloudy"; cond = "흐림"; }
   else if (cloudMed >= 35){ group = "partly"; cond = "구름 조금"; }
@@ -245,13 +246,13 @@ function render(a, det, cur, cons, radar, todayStr){
   else { group = "clear"; cond = "맑음"; }
   const nModels = votes.length;
   $("wx-radar").innerHTML = radar
-    ? (radar.wet ? `📡 실시간 레이더(${radar.age}분 전): <b>현재 위치 근처에 ${cold ? "눈" : "비"}구름 감지</b>` : `📡 실시간 레이더(${radar.age}분 전): 근처에 비구름 없음`)
+    ? (rl ? `📡 실시간 레이더(${radar.age}분 전): <b>현재 위치에 ${rl.name}</b> (${rl.rate})` : `📡 실시간 레이더(${radar.age}분 전): 근처에 비구름 없음`)
       + (nModels ? ` · 모델 ${nModels}개 중 ${votes.filter(Boolean).length}개가 비 예상` : "")
     : (nModels ? `모델 ${nModels}개 중 ${votes.filter(Boolean).length}개가 지금 비 예상 · 구름 ${Math.round(cloudMed)}%` : "");
   const hero = $("wx-hero");
   hero.className = "hero sky-" + group + (group === "clear" || group === "partly" ? (day ? "-day" : "-night") : "");
   $("wx-temp").textContent = Math.round(nowT) + "°";
-  $("wx-ic").textContent = GROUP_ICON[group][day ? 0 : 1];
+  $("wx-ic").textContent = rl ? rl.icon : GROUP_ICON[group][day ? 0 : 1];
   $("wx-cond").textContent = cond;
   $("wx-hl").innerHTML = `최고 ${Math.round(pct(t0.tmax,.5))}° · 최저 ${Math.round(pct(t0.tmin,.5))}°` +
     (c ? ` · 체감 ${Math.round(c.apparent_temperature)}°<br>습도 ${c.relative_humidity_2m}% · 바람 ${c.wind_speed_10m.toFixed(1)}m/s` : "");
@@ -268,16 +269,24 @@ function render(a, det, cur, cons, radar, todayStr){
     stat("📅 주간 비 최고", `${fmtP(peak.rain/peak.n)}<small>${pk.rel.replace("요일","")}</small>`);
 
   const hourByTime = {};
-  const cell = (h, lab, cls) => { hourByTime[h.time] = h; return `<div class="hcell${cls}" data-time="${h.time}" role="button" tabindex="0" aria-pressed="false" title="눌러서 자세히 보기">
-      <div class="t">${lab}</div><div class="i">${hourIcon(h, isNight(h.time))}</div>
-      <div class="p">${h.prob >= .1 ? fmtP(h.prob) : ""}</div><div class="c">${Math.round(h.t50)}°</div></div>`; };
+  const nowKey = hours[0].time.slice(0,13);
+  const radarAt = h => rl && h.time.slice(0,13) === nowKey ? rl : null;
+  const cell = (h, lab, cls) => { hourByTime[h.time] = h; const r = radarAt(h); return `<div class="hcell${cls}" data-time="${h.time}" role="button" tabindex="0" aria-pressed="false" title="눌러서 자세히 보기">
+      <div class="t">${lab}</div><div class="i">${r ? r.icon : hourIcon(h, isNight(h.time))}</div>
+      <div class="p">${r ? r.name : h.prob >= .1 ? fmtP(h.prob) : ""}</div><div class="c">${Math.round(h.t50)}°</div></div>`; };
   const ICON_TEXT = {"☀️":"맑음","🌙":"맑음","⛅":"구름 조금","☁️":"흐림","🌦️":"비 올 수도 있음","🌧️":"비","❄️":"눈"};
   // 시간 상세 패널 내용
   const hourDetail = h => {
-    const ic = hourIcon(h, isNight(h.time)), hr = +h.time.slice(11,13);
+    const r = radarAt(h), hr = +h.time.slice(11,13);
+    const ic = r ? r.icon : hourIcon(h, isNight(h.time));
+    const snowy = h.t50 <= 1;
+    const condText = r ? `지금 ${r.name} 관측 중 (레이더)`
+      : h.prob >= .25 ? `${amountName(Math.max(h.pmed, h.p90 / 2), snowy)} 가능`
+      : ICON_TEXT[ic] || "";
     const L = dayLabel(h.time.slice(0,10), Math.round((new Date(h.time.slice(0,10)) - new Date(todayStr)) / 864e5));
     const item = (k, v, sub) => `<div class="hd-item"><div class="k">${k}</div><div class="v">${v}</div>${sub ? `<div class="s">${sub}</div>` : ""}</div>`;
     const items = [
+      ...(r ? [item("📡 레이더 관측", r.name, `${r.rate} · ${radar.age}분 전`)] : []),
       item("🌡️ 기온", `${h.t50.toFixed(1)}°`, `80% 범위 ${h.t10.toFixed(1)}° ~ ${h.t90.toFixed(1)}°`),
       item("☔ 비·눈 확률", fmtP(h.prob), `${h.n}개 시나리오 중 ${Math.round(h.prob*h.n)}개`),
       item("💧 예상 강수량", h.p90 < 0.05 ? "없음" : h.pmed < 0.05 ? "거의 없음" : `${h.pmed.toFixed(1)}mm`, h.p90 < 0.05 ? "" : `많으면 ${h.p90.toFixed(1)}mm`),
@@ -287,7 +296,7 @@ function render(a, det, cur, cons, radar, todayStr){
     if (h.snow >= .05 || h.t50 <= 2) items.push(item("❄️ 눈 확률", fmtP(h.snow), "적설이 생기는 시나리오 비율"));
     const models = Object.entries(h.byModel).map(([m,[n,r]]) =>
       `<div class="hd-m"><span>${ENS_NAME(m)}</span><i><em style="width:${n ? r/n*100 : 0}%"></em></i><b>${n ? fmtP(r/n) : "–"}</b></div>`).join("");
-    return `<div class="hd-head"><span class="hd-ic">${ic}</span><div><b>${L.rel === "오늘" || L.rel === "내일" || L.rel === "모레" ? L.rel : L.md + " (" + L.dow + ")"} ${hr}시</b><small>${ICON_TEXT[ic] || ""}</small></div>
+    return `<div class="hd-head"><span class="hd-ic">${ic}</span><div><b>${L.rel === "오늘" || L.rel === "내일" || L.rel === "모레" ? L.rel : L.md + " (" + L.dow + ")"} ${hr}시</b><small>${condText}</small></div>
       <button type="button" class="hd-x" aria-label="닫기">✕</button></div>
       <div class="hd-grid">${items.join("")}</div>
       <div class="hd-mt">기관별 비·눈 확률</div><div class="hd-models">${models}</div>`;
@@ -482,6 +491,25 @@ function tempChart(el, hours){
 }
 
 /* ---------- 실시간 레이더 (RainViewer) ---------- */
+// RainViewer 'Universal Blue' 색상 → 반사도(dBZ). 출처: rainviewer.com/files/rainviewer_api_colors_table.csv
+const RV_RAIN="63615914:-10,66635a19:-9,69665c1e:-8,6c685d24:-7,6f6b5f29:-6,726e612e:-5,75706234:-4,78736439:-3,7c75653e:-2,7f786744:-1,827b6949:0,857d6a4e:1,88806c54:2,8b826d59:3,8e856f5e:4,92887164:5,9e93756e:6,aa9e7978:7,b6a97e82:8,c2b4828c:9,cec08796:10,d2c48ba0:11,d6c88faa:12,dacc93b4:13,ded097be:14,88ddeeff:15,6cd1ebff:16,51c5e8ff:17,36bae5ff:18,1baee2ff:19,00a3e0ff:20,009ad5ff:21,0091caff:22,0088bfff:23,007fb4ff:24,0077aaff:25,0070a3ff:26,00699cff:27,006295ff:28,005b8eff:29,005588ff:30,005180ff:31,004e78ff:32,004a70ff:33,004768ff:34,ffee00ff:35,ffe000ff:36,ffd200ff:37,ffc500ff:38,ffb700ff:39,ffaa00ff:40,ff9f00ff:41,ff9500ff:42,ff8b00ff:43,ff8100ff:44,ff4400ff:45,f23600ff:46,e62800ff:47,d91b00ff:48,cd0d00ff:49,c10000ff:50,a80000ff:51,8f0000ff:52,760000ff:53,5d0000ff:54,ffaaffff:55,ff9fffff:56,ff95ffff:57,ff8bffff:58,ff81ffff:59,ff77ffff:60,ff6cffff:61,ff62ffff:62,ff58ffff:63,ff4effff:64,ffffffff:65,ffffffff:66,ffffffff:67,ffffffff:68,ffffffff:69,ffffffff:70,ffffffff:71,ffffffff:72,ffffffff:73,ffffffff:74,00ff00ff:75,00ff00ff:76,00ff00ff:77,00ff00ff:78,00ff00ff:79,00ff00ff:80,00ff00ff:81,00ff00ff:82,00ff00ff:83,00ff00ff:84,00ff00ff:85,00ff00ff:86,00ff00ff:87,00ff00ff:88,00ff00ff:89,00ff00ff:90,00ff00ff:91,00ff00ff:92,00ff00ff:93,00ff00ff:94,00ff00ff:95";
+const RV_SNOW="ceffff0c:-9,cdffff19:-8,ccffff26:-7,cbffff33:-6,cbffff3f:-5,caffff4c:-4,c9ffff59:-3,c8ffff66:-2,c7ffff72:-1,c7ffff7f:0,c6ffff8c:1,c5ffff99:2,c4ffffa5:3,c3ffffb2:4,c3ffffbf:5,c2ffffcc:6,c1ffffd8:7,c0ffffe5:8,bffffff2:9,bfffffff:10,b8f8ffff:11,b2f2ffff:12,abebffff:13,a5e5ffff:14,9fdfffff:15,98d8ffff:16,92d2ffff:17,8bcbffff:18,85c5ffff:19,7fbfffff:20,78b8ffff:21,72b2ffff:22,6babffff:23,65a5ffff:24,5f9fffff:25,5b9bffff:26,5898ffff:27,5595ffff:28,5292ffff:29,4f8fffff:30,4b8bffff:31,4888ffff:32,4585ffff:33,4282ffff:34,3f7fffff:35,3b7bffff:36,3878ffff:37,3575ffff:38,3272ffff:39,2f6fffff:40,2b6bffff:41,2868ffff:42,2565ffff:43,2262ffff:44,1f5fffff:45,1b5bffff:46,1858ffff:47,1555ffff:48,1252ffff:49,0f4fffff:50,0c4bffff:51,0948ffff:52,0645ffff:53,0242ffff:54,003fffff:55,003bffff:56,0038ffff:57,0035ffff:58,0032ffff:59,002fffff:60,002bffff:61,0028ffff:62,0025ffff:63,0022ffff:64,001fffff:65,001bffff:66,0018ffff:67,0015ffff:68,0012ffff:69,000fffff:70,000cffff:71,0009ffff:72,0006ffff:73,0002ffff:74,0000ffff:75,0000ffff:76,0000ffff:77,0000ffff:78,0000ffff:79,0000ffff:80,0000ffff:81,0000ffff:82,0000ffff:83,0000ffff:84,0000ffff:85,0000ffff:86,0000ffff:87,0000ffff:88,0000ffff:89,0000ffff:90,0000ffff:91,0000ffff:92,0000ffff:93,0000ffff:94,0000ffff:95";
+const RV = new Map();
+[[RV_RAIN,false],[RV_SNOW,true]].forEach(([str, snow]) => str.split(",").forEach(p => { const [k,v] = p.split(":"); RV.set(k, {dbz:+v, snow}); }));
+// 반사도 → 강수 세기 단계 (시간당 강수량은 Marshall-Palmer 공식 Z=200R^1.6)
+function precipLevel(dbz, snow){
+  const mmh = Math.pow(Math.pow(10, dbz / 10) / 200, 1 / 1.6);
+  const steps = snow
+    ? [[15,"약한 눈"],[25,"눈"],[35,"많은 눈"],[Infinity,"폭설"]]
+    : [[15,"이슬비"],[25,"약한 비"],[35,"비"],[45,"강한 비"],[Infinity,"폭우"]];
+  const name = steps.find(([lim]) => dbz < lim)[1];
+  const rate = mmh < 0.1 ? "시간당 0.1mm 미만" : `시간당 약 ${mmh < 1 ? mmh.toFixed(1) : Math.round(mmh)}mm`;
+  return {name, rate, mmh, snow, icon: snow ? "❄️" : dbz >= 45 ? "⛈️" : "🌧️"};
+}
+// 예보 강수량(mm/h) → 단계 이름
+const amountName = (mm, snow) => snow
+  ? (mm < 0.5 ? "약한 눈" : mm < 3 ? "눈" : mm < 10 ? "많은 눈" : "폭설")
+  : (mm < 0.5 ? "이슬비" : mm < 3 ? "약한 비" : mm < 10 ? "비" : mm < 30 ? "강한 비" : "폭우");
 // 현재 위치 주변 약 7km 범위의 레이더 픽셀을 읽어 비구름 유무를 판단
 async function radarNow(lat, lon){
   try{
@@ -500,9 +528,18 @@ async function radarNow(lat, lon){
     const g = cv.getContext("2d", {willReadFrequently:true}); g.drawImage(img, 0, 0);
     const R = 3, x0 = Math.max(0, px - R), y0 = Math.max(0, py - R);
     const px_ = g.getImageData(x0, y0, Math.min(256, px + R + 1) - x0, Math.min(256, py + R + 1) - y0).data;
-    let hit = 0, tot = 0, maxA = 0;
-    for (let i = 3; i < px_.length; i += 4){ tot++; if (px_[i] > 0){ hit++; maxA = Math.max(maxA, px_[i]); } }
-    return {wet: hit / tot >= .3, share: hit / tot, age: Math.max(0, Math.round((Date.now() / 1000 - fr.time) / 60))};
+    let hit = 0, tot = 0, nSnow = 0; const dbz = [];
+    for (let i = 0; i < px_.length; i += 4){
+      tot++;
+      if (px_[i+3] === 0) continue;
+      hit++;
+      const k = [px_[i],px_[i+1],px_[i+2],px_[i+3]].map(v => v.toString(16).padStart(2,"0")).join("");
+      const e = RV.get(k); if (e){ dbz.push(e.dbz); if (e.snow) nSnow++; }
+    }
+    const wet = hit / tot >= .3;
+    // 대표 세기 = 감지된 픽셀 반사도의 상위 25% 값
+    const level = wet && dbz.length ? precipLevel(pct(dbz, .75), nSnow > dbz.length / 2) : null;
+    return {wet, level, share: hit / tot, age: Math.max(0, Math.round((Date.now() / 1000 - fr.time) / 60))};
   }catch(e){ return null; }
 }
 
