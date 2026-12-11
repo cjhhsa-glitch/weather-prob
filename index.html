@@ -1028,15 +1028,33 @@ const RadarMap = (() => {
         if (im.complete && im.naturalWidth) ctx.drawImage(im, dx, dy, sc, sc);
       });
       ctx.filter = "none";
-      // 위성 구름 (최대 6단계)
+      // 위성 구름: 프레임 시각에 맞는 위성 영상, 위성이 아직 없는 최근·예측 시각은 최신 영상을 이동 방향으로 밀어서
       if (showCloud && st.sat){
         const S = st.sat, cz = Math.min(z, S.maxZ), sc = 256 * 2 ** (z - cz), nn = 2 ** cz;
-        for (let ty = Math.floor(y0 / sc); ty <= Math.floor((y0 + H) / sc); ty++){
-          if (ty < 0 || ty >= nn) continue;
-          for (let tx = Math.floor(x0 / sc); tx <= Math.floor((x0 + W) / sc); tx++){
-            const t = proc(`${GIBS}${S.layer}/default/${S.time}/GoogleMapsCompatible_Level${S.maxZ}/${cz}/${ty}/${((tx % nn) + nn) % nn}.png`, S.kind);
-            if (t) ctx.drawImage(t, tx * sc - x0, ty * sc - y0, sc, sc);
+        const satAt = ft => {
+          const latest = Date.parse(S.time) / 1000, t = Math.min(Math.floor(ft / 600) * 600, latest);
+          const mins = Math.max(0, (ft - latest) / 60);
+          return {iso: new Date(t * 1000).toISOString().slice(0, 19) + "Z", latestIso: S.time, sx: st.vx * mins * 2 ** (z - 6), sy: st.vy * mins * 2 ** (z - 6), fx: st.vx * (ft - latest) / 60 * 2 ** (z - 6), fy: st.vy * (ft - latest) / 60 * 2 ** (z - 6)};
+        };
+        const url = (iso, tx, ty) => `${GIBS}${S.layer}/default/${iso}/GoogleMapsCompatible_Level${S.maxZ}/${cz}/${ty}/${((tx % nn) + nn) % nn}.png`;
+        const tiles = (sh, fn) => {
+          for (let ty = Math.floor((y0 - sh.y) / sc); ty <= Math.floor((y0 - sh.y + H) / sc); ty++){
+            if (ty < 0 || ty >= nn) continue;
+            for (let tx = Math.floor((x0 - sh.x) / sc); tx <= Math.floor((x0 - sh.x + W) / sc); tx++) fn(tx, ty);
           }
+        };
+        const cur = st.frames[idx];
+        if (cur){
+          const a = satAt(cur.time);
+          tiles({x: a.sx, y: a.sy}, (tx, ty) => {
+            let t = proc(url(a.iso, tx, ty), S.kind), dx = a.sx, dy = a.sy;
+            // 아직 못 받은 시각이면 최신 영상을 이동시켜 대신 그림 (깜빡임 방지)
+            if (!t && a.iso !== a.latestIso){ t = proc(url(a.latestIso, tx, ty), S.kind); dx = a.fx; dy = a.fy; }
+            if (t) ctx.drawImage(t, tx * sc - x0 + dx, ty * sc - y0 + dy, sc, sc);
+          });
+          // 다음 프레임 영상 미리 받기
+          const nx = st.frames[idx + 1] || (timer && st.frames[0]);
+          if (nx){ const b = satAt(nx.time); tiles({x: b.sx, y: b.sy}, (tx, ty) => proc(url(b.iso, tx, ty), S.kind)); }
         }
       }
       // 레이더 (최대 확대 7단계, 더 확대하면 늘려서 그림)
@@ -1082,7 +1100,7 @@ const RadarMap = (() => {
     if (!st) return; stop();
     if (idx >= st.frames.length - 1) idx = -1;
     playBtn.textContent = "⏸"; playBtn.setAttribute("aria-label", "일시정지");
-    timer = setInterval(() => { if (idx >= st.frames.length - 1){ stop(); return; } show(idx + 1); }, 700);
+    timer = setInterval(() => { if (idx >= st.frames.length - 1){ stop(); return; } show(idx + 1); }, 800);
     show(idx + 1);
   };
   playBtn.onclick = () => timer ? stop() : play();
@@ -1167,7 +1185,7 @@ const RadarMap = (() => {
         $("rm-note").textContent = (nc && !nc.still
           ? `비구름이 ${nc.dir} 시속 ${Math.round(nc.speed)}km로 이동 중 · 주황색 시각은 이동을 연장한 예측`
           : "주변에 비구름이 적어 이동 예측은 표시하지 않아요")
-          + (sat ? ` · 구름은 히마와리 위성 ${sat.name} 영상 ${hhmm(Date.parse(sat.time) / 1000)}(약 1시간 지연)${sat.kind === "cloud" ? ", 밤에는 낮은 구름이 덜 보여요" : ""}` : "");
+          + (sat ? ` · 구름은 히마와리 위성 ${sat.name} 영상(최신 ${hhmm(Date.parse(sat.time) / 1000)}, 약 1시간 늦게 나와서 그 뒤는 이동 방향으로 연장)${sat.kind === "cloud" ? ", 밤에는 낮은 구름이 덜 보여요" : ""}` : "");
         if (!timer) show(keepIdx ?? lastObs);
       }catch(e){}
     }
