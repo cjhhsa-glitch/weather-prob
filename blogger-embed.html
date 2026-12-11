@@ -68,6 +68,22 @@ details.card[open] summary::after{transform:rotate(-90deg)}
 .wx-status.err{color:#ec4647}
 
 
+.rmap{position:relative;height:300px;border-radius:14px;overflow:hidden;background:#e8ecf1}
+.rmap canvas{width:100%;height:100%;display:block}
+.rm-time{position:absolute;left:10px;top:10px;background:rgba(255,255,255,.94);padding:4px 10px;border-radius:999px;font-size:13px;font-weight:700;color:#1a1d23;box-shadow:0 1px 4px rgba(0,0,0,.12)}
+.rm-time.fc{background:#fff1dc;color:#b45309}
+.rm-zoom{position:absolute;right:10px;top:10px;display:flex;flex-direction:column;gap:4px}
+.wx-root .rm-zoom button{width:32px;height:32px;border-radius:8px;border:0;background:rgba(255,255,255,.94);font-size:18px;line-height:1;cursor:pointer;color:#1a1d23;padding:0;box-shadow:0 1px 4px rgba(0,0,0,.12)}
+.rm-attr{position:absolute;right:6px;bottom:4px;font-size:9px;color:#555;background:rgba(255,255,255,.75);padding:0 4px;border-radius:4px}
+.rm-attr a{color:inherit}
+.rm-ctrl{display:flex;align-items:center;gap:10px;margin-top:10px}
+.wx-root .rm-ctrl button{width:36px;height:36px;border-radius:50%;border:1px solid var(--border);background:var(--surface);cursor:pointer;font-size:13px;padding:0;flex:none;color:var(--text)}
+.rm-ctrl input[type=range]{flex:1;accent-color:var(--rain);margin:0}
+.rm-legend{display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--text-2);margin-top:8px}
+.rm-legend i{display:inline-block;width:14px;height:8px;border-radius:2px;margin-right:4px;vertical-align:middle}
+@media (max-width:600px){.rmap{height:260px}}
+
+
 .hstrip{display:flex;gap:4px;overflow-x:auto;padding-bottom:6px;scrollbar-width:thin;-webkit-overflow-scrolling:touch}
 .hcell{flex:none;width:56px;text-align:center;padding:8px 0;border-radius:14px;cursor:pointer;border:2px solid transparent;outline:none;-webkit-tap-highlight-color:transparent;transition:background .15s}
 .hcell:hover,.hcell:focus-visible{background:var(--surface-2)}
@@ -202,6 +218,18 @@ details.card[open] summary::after{transform:rotate(-90deg)}
 
   <div id="wx-status" class="wx-status">불러오는 중…</div>
   <div id="wx-body" hidden>
+    <section class="card">
+      <h2>📡 실시간 레이더</h2>
+      <div class="rmap" id="rm">
+        <canvas aria-label="현재 위치 주변 강수 레이더 지도"></canvas>
+        <div class="rm-time" id="rm-time">레이더 불러오는 중…</div>
+        <div class="rm-zoom"><button type="button" id="rm-in" aria-label="확대">+</button><button type="button" id="rm-out" aria-label="축소">−</button></div>
+        <div class="rm-attr">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> · RainViewer</div>
+      </div>
+      <div class="rm-ctrl"><button type="button" id="rm-play" aria-label="재생">▶</button><input type="range" id="rm-slider" min="0" max="0" value="0" aria-label="레이더 시각"></div>
+      <div class="rm-legend" id="rm-legend"></div>
+      <p class="sub" id="rm-note" style="margin:6px 0 0"></p>
+    </section>
     <section class="card">
       <h2>🕒 시간별 예보</h2>
       <div class="hstrip" id="wx-hours"></div><div class="hdetail" hidden></div>
@@ -598,6 +626,7 @@ function render(a, det, cur, cons, radar, todayStr){
     if (my !== reqId) return;
     if (r) radar = r;
     nc = n; paintNow();
+    RadarMap.update(loc.lat, loc.lon, a.offset, n);
     const until = hours[Math.min(3, hours.length - 1)].time;
     document.querySelectorAll("#wx .hcell[data-time]").forEach(el => {
       if (el.dataset.time.slice(0,13) < nowKey || el.dataset.time > until) return;
@@ -906,9 +935,129 @@ async function radarNowcast(lat, lon){
       const wet = vals.length / tot >= .3;
       return {wet, level: wet ? precipLevel(pct(vals, .75), nSnow > vals.length / 2) : null};
     };
-    return {frameTime: fb.time, at, speed, dir, still: !!m.none};
+    return {frameTime: fb.time, at, speed, dir, vx, vy, still: !!m.none};
   }catch(e){ return null; }
 }
+
+/* ---------- 레이더 지도 (배경: CARTO, 레이더: RainViewer) ---------- */
+const RadarMap = (() => {
+  const el = $("rm"), cv = el.querySelector("canvas"), ctx = cv.getContext("2d");
+  const tLabel = $("rm-time"), slider = $("rm-slider"), playBtn = $("rm-play");
+  const imgs = new Map();
+  let st = null, z = 7, idx = 0, timer = null, visible = !("IntersectionObserver" in window), pending = false;
+  const img = (url, plain) => {
+    let im = imgs.get(url);
+    if (!im){ im = new Image(); if (!plain) im.crossOrigin = "anonymous"; im.onload = draw; im.src = url; imgs.set(url, im); }
+    return im;
+  };
+  const wx = (lon, zz) => (lon + 180) / 360 * 256 * 2 ** zz;
+  const wy = (lat, zz) => (1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) / 2 * 256 * 2 ** zz;
+  const hhmm = t => new Date((t + st.offset) * 1000).toISOString().slice(11, 16);
+  function draw(){
+    if (pending) return; pending = true;
+    requestAnimationFrame(() => {
+      pending = false;
+      if (!st || !visible) return;
+      const W = cv.clientWidth, H = cv.clientHeight, dpr = Math.min(2, window.devicePixelRatio || 1);
+      if (!W || !H) return;
+      if (cv.width !== W * dpr || cv.height !== H * dpr){ cv.width = W * dpr; cv.height = H * dpr; }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+      const n = 2 ** z, x0 = wx(st.lon, z) - W / 2, y0 = wy(st.lat, z) - H / 2;
+      const each = (size, zz, fn) => {
+        const nn = 2 ** zz, sc = size;
+        for (let ty = Math.floor(y0 / sc); ty <= Math.floor((y0 + H) / sc); ty++){
+          if (ty < 0 || ty >= nn) continue;
+          for (let tx = Math.floor(x0 / sc); tx <= Math.floor((x0 + W) / sc); tx++) fn(((tx % nn) + nn) % nn, ty, tx * sc - x0, ty * sc - y0, sc);
+        }
+      };
+      // 배경 지도 (OpenStreetMap, 채도를 낮춰 레이더가 잘 보이게)
+      ctx.filter = "grayscale(.75) brightness(1.06) contrast(.92)";
+      each(256, z, (x, y, dx, dy, sc) => {
+        const im = img(`https://tile.openstreetmap.org/${z}/${x}/${y}.png`, true);
+        if (im.complete && im.naturalWidth) ctx.drawImage(im, dx, dy, sc, sc);
+      });
+      ctx.filter = "none";
+      // 레이더 (최대 확대 7단계, 더 확대하면 늘려서 그림)
+      const f = st.frames[idx];
+      if (f){
+        const rz = Math.min(z, 7), sc = 256 * 2 ** (z - rz);
+        const sh = f.lead ? {x: st.vx * f.lead * 2 ** (z - 6), y: st.vy * f.lead * 2 ** (z - 6)} : {x:0, y:0};
+        ctx.globalAlpha = f.lead ? .6 : .8;
+        const nn = 2 ** rz;
+        for (let ty = Math.floor((y0 - sh.y) / sc); ty <= Math.floor((y0 - sh.y + H) / sc); ty++){
+          if (ty < 0 || ty >= nn) continue;
+          for (let tx = Math.floor((x0 - sh.x) / sc); tx <= Math.floor((x0 - sh.x + W) / sc); tx++){
+            const im = img(`${st.host}${f.path}/256/${rz}/${((tx % nn) + nn) % nn}/${ty}/2/1_1.png`);
+            if (im.complete && im.naturalWidth){ ctx.imageSmoothingEnabled = z <= 7; ctx.drawImage(im, tx * sc - x0 + sh.x, ty * sc - y0 + sh.y, sc, sc); }
+          }
+        }
+        ctx.globalAlpha = 1; ctx.imageSmoothingEnabled = true;
+        tLabel.textContent = `${hhmm(f.time)} ${f.lead ? `예측 (+${f.lead}분)` : f === st.frames[st.lastObs] ? "최신 관측" : "관측"}`;
+        tLabel.classList.toggle("fc", !!f.lead);
+      }
+      // 이동 방향 화살표
+      const cx = W / 2, cy = H / 2;
+      if (st.speed >= 3){
+        const len = 46, ang = Math.atan2(st.vy, st.vx), ex = cx + Math.cos(ang) * len, ey = cy + Math.sin(ang) * len;
+        ctx.strokeStyle = "rgba(26,29,35,.75)"; ctx.fillStyle = "rgba(26,29,35,.75)"; ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(ex, ey); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(ex, ey);
+        ctx.lineTo(ex - 10 * Math.cos(ang - .45), ey - 10 * Math.sin(ang - .45));
+        ctx.lineTo(ex - 10 * Math.cos(ang + .45), ey - 10 * Math.sin(ang + .45)); ctx.fill();
+        ctx.font = "600 11px sans-serif"; ctx.textAlign = "center";
+        const lx = cx + Math.cos(ang) * (len + 18), ly = cy + Math.sin(ang) * (len + 18) + 4;
+        ctx.lineWidth = 3; ctx.strokeStyle = "rgba(255,255,255,.9)"; ctx.strokeText(`시속 ${Math.round(st.speed)}km`, lx, ly);
+        ctx.fillText(`시속 ${Math.round(st.speed)}km`, lx, ly);
+      }
+      // 내 위치 핀
+      ctx.beginPath(); ctx.arc(cx, cy, 7, 0, Math.PI * 2); ctx.fillStyle = "#ec4647"; ctx.fill();
+      ctx.lineWidth = 3; ctx.strokeStyle = "#fff"; ctx.stroke();
+    });
+  }
+  const show = i => { idx = Math.max(0, Math.min(st.frames.length - 1, i)); slider.value = idx; draw(); };
+  const stop = () => { clearInterval(timer); timer = null; playBtn.textContent = "▶"; playBtn.setAttribute("aria-label", "재생"); };
+  const play = () => {
+    if (!st) return; stop();
+    if (idx >= st.frames.length - 1) idx = -1;
+    playBtn.textContent = "⏸"; playBtn.setAttribute("aria-label", "일시정지");
+    timer = setInterval(() => { if (idx >= st.frames.length - 1){ stop(); return; } show(idx + 1); }, 700);
+    show(idx + 1);
+  };
+  playBtn.onclick = () => timer ? stop() : play();
+  slider.oninput = () => { stop(); show(+slider.value); };
+  $("rm-in").onclick = () => { z = Math.min(9, z + 1); draw(); };
+  $("rm-out").onclick = () => { z = Math.max(4, z - 1); draw(); };
+  window.addEventListener("resize", draw);
+  if (!visible){
+    new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)){ visible = true; draw(); } }).observe(el);
+  }
+  // 범례 (RainViewer 색상표에서 단계별 색을 가져옴)
+  $("rm-legend").innerHTML = [[10,"이슬비"],[20,"약한 비"],[30,"비"],[40,"강한 비"],[50,"폭우"]].map(([d, name]) => {
+    const hex = [...RV].find(([, v]) => !v.snow && v.dbz === d)[0];
+    const c = [0, 2, 4, 6].map(i => parseInt(hex.slice(i, i + 2), 16));
+    return `<span><i style="background:rgba(${c[0]},${c[1]},${c[2]},${Math.max(.5, c[3] / 255)})"></i>${name}</span>`;
+  }).join("") + `<span><i style="background:rgba(206,255,255,1);outline:1px solid #b9d3e6"></i>눈</span>`;
+
+  return {
+    async update(lat, lon, offset, nc){
+      try{
+        const d = await fetch("https://api.rainviewer.com/public/weather-maps.json").then(r => r.json());
+        const past = d.radar.past || []; if (!past.length) return;
+        const last = past[past.length - 1];
+        const frames = past.filter(f => (last.time - f.time) % 1200 === 0).map(f => ({time:f.time, path:f.path}));
+        const lastObs = frames.length - 1;
+        if (nc && !nc.still) [30, 60, 90].forEach(L => frames.push({time: last.time + L * 60, path: last.path, lead: L}));
+        const keepIdx = st && st.lat === lat && st.lon === lon ? idx === st.frames.length - 1 || idx === st.lastObs ? null : idx : null;
+        st = {lat, lon, offset, host: d.host, frames, lastObs, vx: nc ? nc.vx : 0, vy: nc ? nc.vy : 0, speed: nc && !nc.still ? nc.speed : 0};
+        slider.max = frames.length - 1;
+        $("rm-note").textContent = nc && !nc.still
+          ? `비구름이 ${nc.dir} 시속 ${Math.round(nc.speed)}km로 이동 중 · 주황색 시각은 이동을 연장한 예측`
+          : "주변에 비구름이 적어 이동 예측은 표시하지 않아요";
+        if (!timer) show(keepIdx ?? lastObs);
+      }catch(e){}
+    }
+  };
+})();
 
 /* ---------- 불러오기 ---------- */
 let reqId = 0, nowRefresher = null, lastRadar = 0, lastFull = 0;
